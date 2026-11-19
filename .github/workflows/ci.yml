@@ -1,0 +1,196 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # bash -eo pipefail: a failing curl in "curl | bash" fails the step.
+    shell: bash
+
+jobs:
+  checks:
+    name: Checks and installer smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The runner's own python3 is enough: the checker and the test server use
+      # only the standard library, so no setup action is needed.
+      - name: Repository checks (sync, em dashes, BOM/CR, bash -n, 7 pillars / 29 checks)
+        run: |
+          python3 --version
+          python3 scripts/check_repo.py
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck scripts/install.sh
+
+      - name: Installer argument handling
+        run: |
+          set -u
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          expect_exit() {
+            want="$1"
+            shift
+            set +e
+            bash scripts/install.sh "$@" >/dev/null 2>&1
+            got=$?
+            set -e
+            [ "$got" -eq "$want" ] || fail "install.sh $* exited $got, expected $want"
+          }
+          expect_exit 2
+          expect_exit 2 --bogus
+          expect_exit 2 --claude --ref
+          expect_exit 2 --claude --dir
+          expect_exit 2 --claude --dir /nonexistent/applied-ai-audit-ci
+          expect_exit 2 --claude --ref '../evil'
+          expect_exit 0 --help
+          help_text="$(bash scripts/install.sh --help)"
+          grep -qF -- '--copilot' <<<"$help_text" || fail "--help does not list --copilot"
+          echo "argument handling OK"
+
+      - name: Smoke test, clone path
+        run: |
+          set -u
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          unset APPLIED_AI_AUDIT_RAW_BASE
+          repo="$PWD"
+          claude_src="$repo/integrations/claude-code/audit-ai.md"
+          cursor_src="$repo/integrations/cursor/applied-ai-audit.mdc"
+          copilot_src="$repo/integrations/copilot/audit-ai.prompt.md"
+          check_all() {
+            cmp "$1/.claude/commands/audit-ai.md" "$claude_src"
+            cmp "$1/.cursor/rules/applied-ai-audit.mdc" "$cursor_src"
+            cmp "$1/.github/prompts/audit-ai.prompt.md" "$copilot_src"
+          }
+          check_single() {
+            dir="$(mktemp -d)"
+            out="$(bash scripts/install.sh "$1" --dir "$dir")"
+            printf '%s\n' "$out"
+            grep -qF "Source:  local clone at $repo" <<<"$out" || fail "$1 did not use the local clone"
+            cmp "$dir/$2" "$3"
+            count="$(find "$dir" -type f | wc -l | tr -d ' ')"
+            [ "$count" -eq 1 ] || fail "$1 wrote $count files, expected 1"
+          }
+
+          check_single --claude .claude/commands/audit-ai.md "$claude_src"
+          check_single --cursor .cursor/rules/applied-ai-audit.mdc "$cursor_src"
+          check_single --copilot .github/prompts/audit-ai.prompt.md "$copilot_src"
+
+          # A project path with a space, installed from another cwd.
+          project="$(mktemp -d)/my project"
+          mkdir -p "$project"
+          (cd / && bash "$repo/scripts/install.sh" --all --dir "$project")
+          check_all "$project"
+
+          out="$(bash scripts/install.sh --all --dir "$project")"
+          printf '%s\n' "$out"
+          grep -qF "Summary: 0 installed, 0 updated, 3 unchanged, 0 skipped" <<<"$out" || fail "second run did not report 3 unchanged"
+
+          printf 'local edit\n' >>"$project/.claude/commands/audit-ai.md"
+          out="$(bash scripts/install.sh --all --dir "$project")"
+          printf '%s\n' "$out"
+          grep -qF "Summary: 0 installed, 0 updated, 2 unchanged, 1 skipped" <<<"$out" || fail "modified file was not skipped"
+          grep -qx 'local edit' "$project/.claude/commands/audit-ai.md" || fail "modified file was overwritten without --force"
+
+          out="$(bash scripts/install.sh --claude --force --dir "$project")"
+          printf '%s\n' "$out"
+          grep -qF "Summary: 0 installed, 1 updated, 0 unchanged, 0 skipped" <<<"$out" || fail "--force did not update the file"
+          check_all "$project"
+
+          # A file where a target directory should be stops the run before
+          # anything is written.
+          blocked="$(mktemp -d)"
+          printf 'not a directory\n' >"$blocked/.github"
+          if bash scripts/install.sh --all --dir "$blocked"; then
+            fail "a file in place of .github did not fail"
+          fi
+          count="$(find "$blocked" -type f | wc -l | tr -d ' ')"
+          [ "$count" -eq 1 ] || fail "a blocked run wrote $((count - 1)) files"
+          echo "clone path OK"
+
+      - name: Smoke test, piped path (curl | bash against a local server)
+        run: |
+          set -u
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          repo="$PWD"
+          port=8765
+          base="http://127.0.0.1:$port"
+
+          # Serve a raw.githubusercontent.com look-alike: <base>/<ref>/<path>.
+          serve="$(mktemp -d)"
+          mkdir -p "$serve/main" "$serve/broken/integrations/claude-code"
+          cp -R prompts integrations scripts "$serve/main/"
+          printf '<!DOCTYPE html>\n<html><body>Not Found</body></html>\n' >"$serve/broken/integrations/claude-code/audit-ai.md"
+          python3 -m http.server "$port" --bind 127.0.0.1 --directory "$serve" >/dev/null 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null "$base/main/scripts/install.sh"
+
+          # Exported so it reaches bash on the right side of the pipe.
+          export APPLIED_AI_AUDIT_RAW_BASE="$base"
+          install_piped() {
+            curl -fsSL "$base/main/scripts/install.sh" | bash -s -- "$@"
+          }
+          check_all() {
+            cmp "$1/.claude/commands/audit-ai.md" "$repo/integrations/claude-code/audit-ai.md"
+            cmp "$1/.cursor/rules/applied-ai-audit.mdc" "$repo/integrations/cursor/applied-ai-audit.mdc"
+            cmp "$1/.github/prompts/audit-ai.prompt.md" "$repo/integrations/copilot/audit-ai.prompt.md"
+          }
+
+          # Run from a different cwd with no --dir: the cwd is the project.
+          project="$(mktemp -d)"
+          cd "$project"
+          out="$(install_piped --all)"
+          printf '%s\n' "$out"
+          grep -qF "Source:  $base/main" <<<"$out" || fail "piped run did not download from the test server"
+          check_all "$project"
+
+          out="$(install_piped --all)"
+          printf '%s\n' "$out"
+          grep -qF "Summary: 0 installed, 0 updated, 3 unchanged, 0 skipped" <<<"$out" || fail "second run did not report 3 unchanged"
+
+          printf 'local edit\n' >>"$project/.cursor/rules/applied-ai-audit.mdc"
+          out="$(install_piped --all)"
+          printf '%s\n' "$out"
+          grep -qF "Summary: 0 installed, 0 updated, 2 unchanged, 1 skipped" <<<"$out" || fail "modified file was not skipped"
+          grep -qx 'local edit' "$project/.cursor/rules/applied-ai-audit.mdc" || fail "modified file was overwritten without --force"
+
+          # A piped run never copies from a clone: not from the clone root, and
+          # not from a cwd holding a file named "main" (the name bash reports for
+          # a piped script inside a function) beside a decoy ../prompts/.
+          fromclone="$(mktemp -d)"
+          out="$(cd "$repo" && cat scripts/install.sh | bash -s -- --claude --dir "$fromclone")"
+          printf '%s\n' "$out"
+          grep -qF "Source:  $base/main" <<<"$out" || fail "a piped run from the clone root used the clone"
+          decoy="$(mktemp -d)"
+          mkdir -p "$decoy/prompts" "$decoy/project"
+          printf 'old copy\n' >"$decoy/prompts/applied-ai-audit.md"
+          printf 'binary\n' >"$decoy/project/main"
+          out="$(cd "$decoy/project" && install_piped --claude)"
+          printf '%s\n' "$out"
+          grep -qF "Source:  $base/main" <<<"$out" || fail "a file named main made the piped run use a clone"
+          cmp "$decoy/project/.claude/commands/audit-ai.md" "$repo/integrations/claude-code/audit-ai.md"
+
+          # A missing ref (HTTP 404) and a non-frontmatter body must both fail
+          # and leave the target directory empty.
+          empty="$(mktemp -d)"
+          if install_piped --all --ref missing-ref --dir "$empty"; then
+            fail "a missing ref did not fail"
+          fi
+          if install_piped --claude --ref broken --dir "$empty"; then
+            fail "an HTML body was accepted"
+          fi
+          count="$(find "$empty" -type f | wc -l | tr -d ' ')"
+          [ "$count" -eq 0 ] || fail "failed downloads wrote $count files"
+          echo "piped path OK"
